@@ -61,7 +61,7 @@ class SpreadsheetModel {
       'certificado_solicitado', 'calificacion_minima', 'razon_no_certificado', 'tipo_valor','valor_unitario','valor_inscripcion',
       'becas_convenio', 'becas_estudiantes', 'becas_docentes', 'becas_egresados', 'becas_funcionarios',
       'becas_otros', 'becas_total', 'periodicidad_oferta', 'organizacion_actividad', 'otro_tipo_act','extension_solidaria','costo_extension_solidaria','pieza_grafica','personal_externo',
-      'observaciones_cambios', 'aplica_creditos'
+      'observaciones_cambios', 'aplica_creditos', 'correo_solicitante'
     ],
     {
       1: ['B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J'],
@@ -215,7 +215,7 @@ class SpreadsheetModel {
   const USUARIOS = new SpreadsheetModel(
     'USUARIOS',
     [
-      'id_usuario', 'correo_usuario', 'nombre_usuario', 'role'
+      'id_usuario', 'correo_usuario', 'nombre_usuario', 'role', 'dependencia'
     ]
   );
 

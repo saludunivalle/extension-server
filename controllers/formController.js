@@ -116,7 +116,7 @@ async function appendWorkflowHistory({ idSolicitud, userId, role, action, previo
 
 async function getUserRoleInfo(userId) {
   if (!userId) {
-    return { role: '', isAdmin: false };
+    return { role: '', isAdmin: false, email: '' };
   }
 
   const rows = await sheetsService.getUsers();
@@ -129,12 +129,81 @@ async function getUserRoleInfo(userId) {
     (row) => String(row[3] || '').trim().toLowerCase() === 'admin'
   ) || matchingRows[0];
 
-  const role = String(preferredRow?.[3] || '').trim().toLowerCase() === 'admin' ? 'admin' : '';
+  const role = String(preferredRow?.[3] || '').trim().toLowerCase();
+  const email = String(preferredRow?.[1] || '').trim().toLowerCase();
+  const dependencia = String(preferredRow?.[4] || '').trim();
 
   return {
     role,
-    isAdmin: role.toLowerCase() === 'admin'
+    isAdmin: role.toLowerCase() === 'admin',
+    email,
+    dependencia
   };
+}
+
+function normalizeEmailValue(value) {
+  return String(value || '').trim().toLowerCase();
+}
+
+function normalizeDependencyValue(value) {
+  return String(value || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+}
+
+function isCoordinatorRole(role) {
+  return normalizeDependencyValue(role).includes('coordinador');
+}
+
+function extractSolicitudesMetaMap(solicitudesRows = []) {
+  const fields = sheetsService.fieldDefinitions?.SOLICITUDES || [];
+  const coordEmailIdx = fields.indexOf('correo_coordinador');
+  const applicantEmailIdx = fields.indexOf('correo_solicitante');
+  const dependencyTypeIdx = fields.indexOf('dependencia_tipo');
+  const schoolIdx = fields.indexOf('nombre_escuela');
+  const dependencyNameIdx = fields.indexOf('nombre_dependencia');
+  const map = new Map();
+
+  for (const row of solicitudesRows) {
+    const id = String(row?.[0] || '').trim();
+    if (!id) continue;
+    map.set(id, {
+      dependencia: dependencyNameIdx >= 0 ? row[dependencyNameIdx] || '' : '',
+      dependencia_tipo: dependencyTypeIdx >= 0 ? row[dependencyTypeIdx] || '' : '',
+      nombre_escuela: schoolIdx >= 0 ? row[schoolIdx] || '' : '',
+      nombre_dependencia: dependencyNameIdx >= 0 ? row[dependencyNameIdx] || '' : '',
+      correo_coordinador: coordEmailIdx >= 0 ? normalizeEmailValue(row[coordEmailIdx]) : '',
+      correo_solicitante: applicantEmailIdx >= 0 ? normalizeEmailValue(row[applicantEmailIdx]) : '',
+    });
+  }
+  return map;
+}
+
+function canUserAccessSolicitud({ userId, userEmail, userRole, userDependency, isAdmin, creatorId, solicitudMeta }) {
+  if (isAdmin) return true;
+  if (String(creatorId || '').trim() === String(userId || '').trim()) return true;
+  if (
+    isCoordinatorRole(userRole) &&
+    normalizeDependencyValue(userDependency) &&
+    solicitudMeta &&
+    (normalizeDependencyValue(solicitudMeta.dependencia_tipo) === 'oficinas'
+      ? [solicitudMeta.nombre_dependencia]
+      : normalizeDependencyValue(solicitudMeta.dependencia_tipo) === 'escuelas'
+        ? [solicitudMeta.nombre_escuela]
+        : [solicitudMeta.nombre_escuela, solicitudMeta.nombre_dependencia])
+      .some((value) => normalizeDependencyValue(value) === normalizeDependencyValue(userDependency))
+  ) {
+    return true;
+  }
+  const normalizedEmail = normalizeEmailValue(userEmail);
+  if (!normalizedEmail || !solicitudMeta) return false;
+  return (
+    normalizedEmail === solicitudMeta.correo_solicitante ||
+    normalizedEmail === solicitudMeta.correo_coordinador
+  );
 }
 
 function getDefaultEstadoFormularios() {
@@ -695,6 +764,23 @@ const guardarProgreso = async (req, res) => {
       }
     }
 
+    // Guardar correo_solicitante en columna BC de SOLICITUDES si viene en formData
+    if (sheetName === 'SOLICITUDES' && Object.prototype.hasOwnProperty.call(formData, 'correo_solicitante')) {
+      const correoSolicitante = normalizeEmailValue(formData.correo_solicitante);
+      try {
+        await sheetsService.updateRequestProgress({
+          sheetName: 'SOLICITUDES',
+          rowIndex: rowInfo.rowIndex,
+          startColumn: 'BC',
+          endColumn: 'BC',
+          values: [correoSolicitante]
+        });
+        console.log(`✅ correo_solicitante guardado en columna BC: ${correoSolicitante}`);
+      } catch (colBcError) {
+        console.error('Error al actualizar columna BC (correo_solicitante):', colBcError);
+      }
+    }
+
     console.log(`✅ Progreso guardado para ${sheetName}, Solicitud ${id_solicitud}, Paso ${parsedPaso}`);
 
     // --- Lógica para actualizar ETAPAS ---
@@ -895,7 +981,7 @@ const getRequests = async (req, res) => {
     }
 
     const client = sheetsService.getClient();
-    const { role, isAdmin } = await getUserRoleInfo(userId);
+    const { role, isAdmin, email: userEmail, dependencia: userDependency } = await getUserRoleInfo(userId);
 
     const activeResponse = await client.spreadsheets.values.get({
       spreadsheetId: sheetsService.spreadsheetId,
@@ -907,25 +993,21 @@ const getRequests = async (req, res) => {
       return res.status(404).json({ error: 'No se encontraron solicitudes activas o terminadas' });
     }
 
-    // ETAPAS no contiene la dependencia; se completa desde SOLICITUDES.
+    // ETAPAS no contiene la dependencia ni correos de solicitante/coordinador; se completan desde SOLICITUDES.
     const solicitudesResponse = await client.spreadsheets.values.get({
       spreadsheetId: sheetsService.spreadsheetId,
-      range: 'SOLICITUDES!A2:BB',
+      range: 'SOLICITUDES!A2:BC',
     });
-    const dependenciaBySolicitud = new Map(
-      (solicitudesResponse.data.values || []).map((row) => [
-        String(row[0] || ''),
-        row[9] || '',
-      ]),
-    );
+    const solicitudMetaById = extractSolicitudesMetaMap(solicitudesResponse.data.values || []);
     const rowsWithDependency = rows.map((row) => {
       const paddedRow = Array(21).fill('');
       row.forEach((cell, idx) => {
         if (idx < 21) paddedRow[idx] = cell;
       });
-      return [
+      const meta = solicitudMetaById.get(String(row[0] || '').trim());
+        return [
         ...paddedRow,
-        dependenciaBySolicitud.get(String(row[0] || '')) || '',
+        meta?.dependencia || '',
       ];
     });
     const cortesResponse = await client.spreadsheets.values.get({
@@ -977,9 +1059,12 @@ const getRequests = async (req, res) => {
       }
     });
 
+    const currentUserIsDirector = ['director', 'director_escuela'].includes(String(role || '').trim().toLowerCase()) || String(role || '').toLowerCase().includes('director');
     const rowsWithCompletion = rowsWithDependency.map((row) => {
       const solId = String(row[0] || '').trim();
       const corte = latestCorteBySolicitud.get(solId) || [];
+      const meta = solicitudMetaById.get(solId) || {};
+      const directorOwnRequest = currentUserIsDirector && String(row[1] || '').trim() === String(userId).trim();
       const firmas = firmasBySolicitud.get(solId) || {
         solicitante: false,
         director: false,
@@ -994,13 +1079,23 @@ const getRequests = async (req, res) => {
         corte[9] || '',
         firmas.solicitante,
         firmas.director,
-        firmas.solicitante && firmas.director,
+        firmas.director && (directorOwnRequest || firmas.solicitante),
         firmas.solicitanteInfo,
         firmas.directorInfo,
+        meta.correo_solicitante || '',
+        meta.correo_coordinador || '',
       ];
     });
 
-    const canAccessRow = (row) => isAdmin || row[1] === userId;
+    const canAccessRow = (row) => canUserAccessSolicitud({
+      userId,
+      userEmail,
+      userRole: role,
+      userDependency,
+      isAdmin,
+      creatorId: row[1],
+      solicitudMeta: solicitudMetaById.get(String(row[0] || '').trim()),
+    });
     const visibleRows = rowsWithCompletion.filter((row) => canAccessRow(row));
 
     const activeRequests = visibleRows.filter((row) => getEstadoGeneralFromRow(row) === ESTADOS_GENERALES.EN_PROCESO);
@@ -1039,25 +1134,33 @@ const getActiveRequests = async (req, res) => {
     }
     
     const client = sheetsService.getClient();
-    const { isAdmin } = await getUserRoleInfo(userId);
+    const { role, isAdmin, email: userEmail, dependencia: userDependency } = await getUserRoleInfo(userId);
 
     // 1. Obtener datos de ETAPAS con manejo de errores mejorado
-    const etapasResponse = await client.spreadsheets.values.get({
-      spreadsheetId: sheetsService.spreadsheetId,
-      range: 'ETAPAS!A2:K',
-    }).catch(err => {
-      console.error(`Error al acceder a ETAPAS: ${err.message}`);
-      throw new Error(`Error al acceder a ETAPAS: ${err.message}`);
-    });
+    const [etapasResponse, solicitudesResponse] = await Promise.all([
+      client.spreadsheets.values.get({
+        spreadsheetId: sheetsService.spreadsheetId,
+        range: 'ETAPAS!A2:K',
+      }).catch(err => {
+        console.error(`Error al acceder a ETAPAS: ${err.message}`);
+        throw new Error(`Error al acceder a ETAPAS: ${err.message}`);
+      }),
+      client.spreadsheets.values.get({
+        spreadsheetId: sheetsService.spreadsheetId,
+        range: 'SOLICITUDES!A2:BC',
+      }).catch(() => ({ data: { values: [] } })),
+    ]);
 
     const etapasRows = etapasResponse.data.values || [];
+    const solicitudMetaById = extractSolicitudesMetaMap(solicitudesResponse.data.values || []);
     
     // 2. Filtrar y mapear con validación robusta de datos
     const activeRequests = etapasRows
       .filter(row => {
         const estadoGeneral = getEstadoGeneralFromRow(row);
+        const meta = solicitudMetaById.get(String(row[0] || '').trim());
         return row.length >= 9 && 
-               (isAdmin || row[1] === userId) && 
+               canUserAccessSolicitud({ userId, userEmail, userRole: role, userDependency, isAdmin, creatorId: row[1], solicitudMeta: meta }) && 
                estadoGeneral === ESTADOS_GENERALES.EN_PROCESO;
       })
       .map(row => {
@@ -1065,6 +1168,7 @@ const getActiveRequests = async (req, res) => {
         const etapa = row[4] ? parseInt(row[4], 10) : 1;
         const paso = row[7] ? parseInt(row[7], 10) : 1;
         const estadoGeneral = getEstadoGeneralFromRow(row);
+        const meta = solicitudMetaById.get(String(row[0] || '').trim());
         
         // Parsing seguro de JSON
         const estadoFormularios = parseEstadoFormularios(row[5]);
@@ -1079,7 +1183,9 @@ const getActiveRequests = async (req, res) => {
           estadoFormularios,
           estado_general: estadoGeneral,
           comentarios: row[10] || '',
-          nombre_actividad: row[6]?.trim() || 'Sin nombre'
+          nombre_actividad: row[6]?.trim() || 'Sin nombre',
+          correo_solicitante: meta?.correo_solicitante || '',
+          correo_coordinador: meta?.correo_coordinador || '',
         };
       });
 
@@ -1106,35 +1212,49 @@ const getCompletedRequests = async (req, res) => {
 
     console.log('Obteniendo solicitudes completadas para el usuario:', userId);
     const client = sheetsService.getClient();
-    const { isAdmin } = await getUserRoleInfo(userId);
+    const { role, isAdmin, email: userEmail, dependencia: userDependency } = await getUserRoleInfo(userId);
 
-    const etapasResponse = await client.spreadsheets.values.get({
-      spreadsheetId: sheetsService.spreadsheetId,
-      range: 'ETAPAS!A2:K',
-    });
+    const [etapasResponse, solicitudesResponse] = await Promise.all([
+      client.spreadsheets.values.get({
+        spreadsheetId: sheetsService.spreadsheetId,
+        range: 'ETAPAS!A2:K',
+      }),
+      client.spreadsheets.values.get({
+        spreadsheetId: sheetsService.spreadsheetId,
+        range: 'SOLICITUDES!A2:BC',
+      }).catch(() => ({ data: { values: [] } })),
+    ]);
 
     const rows = etapasResponse.data.values;
     if (!rows || rows.length === 0) {
       return res.status(404).json({ error: 'No se encontraron solicitudes completadas' });
     }
 
+    const solicitudMetaById = extractSolicitudesMetaMap(solicitudesResponse.data.values || []);
+
     const completedRequests = rows
       .filter((row) => {
         const estadoGeneral = getEstadoGeneralFromRow(row);
-        return (isAdmin || row[1] === userId) && estadoGeneral !== ESTADOS_GENERALES.EN_PROCESO;
+        const meta = solicitudMetaById.get(String(row[0] || '').trim());
+        return canUserAccessSolicitud({ userId, userEmail, userRole: role, userDependency, isAdmin, creatorId: row[1], solicitudMeta: meta }) && estadoGeneral !== ESTADOS_GENERALES.EN_PROCESO;
       })
-      .map((row) => ({
-        idSolicitud: row[0],
-        id_usuario: row[1] || 'N/A',
-        fecha_solicitud: row[2] || '',
-        nombre_usuario: row[3] || 'N/A',
-        formulario: parseInt(row[4]),
-        etapa_actual: parseInt(row[4]),
-        paso: parseInt(row[7]),
-        estado_general: getEstadoGeneralFromRow(row),
-        comentarios: row[10] || '',
-        nombre_actividad: row[6]
-      }));
+      .map((row) => {
+        const meta = solicitudMetaById.get(String(row[0] || '').trim());
+        return {
+          idSolicitud: row[0],
+          id_usuario: row[1] || 'N/A',
+          fecha_solicitud: row[2] || '',
+          nombre_usuario: row[3] || 'N/A',
+          formulario: parseInt(row[4]),
+          etapa_actual: parseInt(row[4]),
+          paso: parseInt(row[7]),
+          estado_general: getEstadoGeneralFromRow(row),
+          comentarios: row[10] || '',
+          nombre_actividad: row[6],
+          correo_solicitante: meta?.correo_solicitante || '',
+          correo_coordinador: meta?.correo_coordinador || '',
+        };
+      });
 
     console.log('Solicitudes completadas:', completedRequests);
     res.status(200).json(completedRequests);
@@ -2298,8 +2418,16 @@ const enviarSolicitudRevision = async (req, res) => {
     }
 
     const fila = rows[filaIndex];
-    const isAdmin = await userIsAdmin(userId);
-    if (!isAdmin && String(fila[1] || '').trim() !== String(userId).trim()) {
+    const { role, isAdmin, email: userEmail, dependencia: userDependency } = await getUserRoleInfo(userId);
+    const solicitudResponse = await client.spreadsheets.values.get({
+      spreadsheetId: sheetsService.spreadsheetId,
+      range: 'SOLICITUDES!A:BC'
+    });
+    const solicitudRows = (solicitudResponse.data.values || []).slice(1);
+    const solicitudMetaById = extractSolicitudesMetaMap(solicitudRows);
+    const solicitudMeta = solicitudMetaById.get(String(id_solicitud).trim());
+
+    if (!canUserAccessSolicitud({ userId, userEmail, userRole: role, userDependency, isAdmin, creatorId: fila[1], solicitudMeta })) {
       return res.status(403).json({
         success: false,
         error: 'No tienes permisos para enviar esta solicitud a revisión'
@@ -2328,11 +2456,7 @@ const enviarSolicitudRevision = async (req, res) => {
     }
 
     const estadoFormularios = parseEstadoFormularios(fila[5]);
-    const solicitudResponse = await client.spreadsheets.values.get({
-      spreadsheetId: sheetsService.spreadsheetId,
-      range: 'SOLICITUDES!A:V'
-    });
-    const solicitudRow = (solicitudResponse.data.values || []).slice(1)
+    const solicitudRow = solicitudRows
       .find((row) => String(row[0] || '').trim() === String(id_solicitud).trim());
     const totalHoras = Number(solicitudRow?.[21] || 0);
     const formulariosSolicitados = sanitizeFormularios(formularios);

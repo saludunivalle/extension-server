@@ -12,7 +12,7 @@ const report1Config = {
   // Definición de hojas necesarias para este reporte
   sheetDefinitions: {
     SOLICITUDES: {
-      range: 'SOLICITUDES!A2:BB',
+      range: 'SOLICITUDES!A2:BC',
       fields: [
         'id_solicitud', 'nombre_actividad','fecha_solicitud', 'programa', 'nombre_solicitante', 'dependencia_tipo',
         'nombre_escuela', 'nombre_departamento', 'nombre_seccion', 'nombre_dependencia', 'entradas_diseño', 'introduccion',

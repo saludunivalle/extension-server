@@ -23,7 +23,7 @@ class SheetsService {
     }
     const response = await this.client.spreadsheets.values.get({
       spreadsheetId: this.spreadsheetId,
-      range: 'USUARIOS!A2:D'
+      range: 'USUARIOS!A2:E'
     });
     this.usersCache = response.data.values || [];
     this.usersCacheExpiresAt = now + 60000; // 60 segundos de caché
@@ -422,7 +422,7 @@ class SheetsService {
     try {
       const hojas = definicionesHojas || {
         SOLICITUDES: {
-          range: 'SOLICITUDES!A2:BB',
+          range: 'SOLICITUDES!A2:BC',
           fields: this.fieldDefinitions.SOLICITUDES
         },
         SOLICITUDES2: {

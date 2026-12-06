@@ -87,6 +87,25 @@ class WorkflowNotificationService {
     return text(user?.correo_usuario || user?.email);
   }
 
+  async getSolicitudEmails(idSolicitud) {
+    if (!idSolicitud) return { correo_solicitante: '', correo_coordinador: '' };
+    const fields = sheetsService.fieldDefinitions.SOLICITUDES;
+    const rows = await readRows('SOLICITUDES');
+    const row = rows.find(r => text(r[0]) === text(idSolicitud));
+    if (!row) return { correo_solicitante: '', correo_coordinador: '' };
+    const obj = rowObject(fields, row, 0);
+    return {
+      correo_solicitante: text(obj.correo_solicitante),
+      correo_coordinador: text(obj.correo_coordinador),
+    };
+  }
+
+  async getApplicantRecipientEmail(idSolicitud, applicantId) {
+    const { correo_solicitante } = await this.getSolicitudEmails(idSolicitud);
+    if (correo_solicitante) return correo_solicitante;
+    return this.getUserEmail(applicantId);
+  }
+
   async getRoleEmails(role) {
     if (!role) return [];
     const normalizedRole = normalizeRole(role);
@@ -329,7 +348,7 @@ class WorkflowNotificationService {
     const notifications = [];
 
     // 1. Notificar al Solicitante
-    const applicantEmail = await this.getUserEmail(finalApplicantId);
+    const applicantEmail = await this.getApplicantRecipientEmail(idSolicitud, finalApplicantId);
     const applicantSubject = `[Extensión] Solicitud #${idSolicitud} ${isResubmission ? 'reenviada' : 'enviada'} a ${stageLabel}`;
     const applicantMessage = `Su solicitud #${idSolicitud} ha sido ${actionLabel} y se encuentra en la etapa de ${stageLabel}. En breve el equipo revisor continuará con su evaluación.`;
     const applicantHtml = this.buildHtmlTemplate({
@@ -429,7 +448,7 @@ class WorkflowNotificationService {
     const nextLabel = this.stageLabels[nextStage] || nextStage;
 
     const notifications = [];
-    const applicantEmail = await this.getUserEmail(applicantId);
+    const applicantEmail = await this.getApplicantRecipientEmail(idSolicitud, applicantId);
 
     // Confirmar al Revisor 2 que su aprobación quedó registrada.
     // La notificación de avance al solicitante y al siguiente responsable
@@ -644,7 +663,7 @@ class WorkflowNotificationService {
 
     const formattedObs = this.formatObservations(observations, comment);
     const notifications = [];
-    const applicantEmail = await this.getUserEmail(applicantId);
+    const applicantEmail = await this.getApplicantRecipientEmail(idSolicitud, applicantId);
 
     // Caso 1: Devuelta al solicitante (desde revision_1 o revision_2)
     if (toStage === 'solicitud') {
@@ -809,7 +828,7 @@ class WorkflowNotificationService {
     const applicantId = fullStage.id_usuario;
     const applicantName = fullStage.nombre_solicitante || 'Solicitante';
     const activityName = fullStage.nombre_actividad || 'Actividad de extensión';
-    const applicantEmail = await this.getUserEmail(applicantId);
+    const applicantEmail = await this.getApplicantRecipientEmail(idSolicitud, applicantId);
 
     const subject = `[Extensión] Solicitud #${idSolicitud} enviada a Decanato`;
     const message = `Su solicitud #${idSolicitud} ("${activityName}") cuenta con todas las firmas requeridas (solicitante y director de escuela) y ha sido remitida exitosamente a Decanato para la revisión final y expedición de resolución.`;
@@ -852,7 +871,7 @@ class WorkflowNotificationService {
     const applicantId = fullStage.id_usuario;
     const applicantName = fullStage.nombre_solicitante || 'Solicitante';
     const activityName = fullStage.nombre_actividad || 'Actividad de extensión';
-    const applicantEmail = await this.getUserEmail(applicantId);
+    const applicantEmail = await this.getApplicantRecipientEmail(idSolicitud, applicantId);
 
     const isApproved = String(resultado).toLowerCase().includes('aprob');
     const badgeColor = isApproved ? '#16a34a' : '#dc2626';
@@ -894,6 +913,7 @@ class WorkflowNotificationService {
     stage = {},
     signature = {},
     bothSigned = false,
+    firma_solicitante_requerida = true,
     signerUser = {}
   }) {
     const idSolicitud = stage.id_solicitud;
@@ -901,7 +921,7 @@ class WorkflowNotificationService {
     const applicantId = fullStage.id_usuario;
     const applicantName = fullStage.nombre_solicitante || 'Solicitante';
     const activityName = fullStage.nombre_actividad || 'Actividad de extensión';
-    const applicantEmail = await this.getUserEmail(applicantId);
+    const applicantEmail = await this.getApplicantRecipientEmail(idSolicitud, applicantId);
     const directorEmails = await this.getRoleEmails('director');
 
     const signerType = signature.tipo_firma;
@@ -1039,13 +1059,15 @@ class WorkflowNotificationService {
       }
 
     } else {
-      // --- CASO 2: Ambas firmas completas ---
+      // --- CASO 2: Firmas requeridas completas ---
       // 2.1 Al Solicitante
       const solSubject = `[Extensión] ¡Firmas completadas con éxito! - Solicitud #${idSolicitud}`;
-      const solMsg = `Nos complace informarle que la solicitud de extensión **#${idSolicitud}** ("${activityName}") cuenta con ambas firmas institucionales requeridas (Solicitante y Director de Escuela).\n\nLos formularios oficiales en formato PDF han sido consolidados con las firmas digitales correspondientes y la solicitud se encuentra lista para ser remitida a la dependencia de Presupuesto.`;
+      const solMsg = firma_solicitante_requerida
+        ? `Nos complace informarle que la solicitud de extensión **#${idSolicitud}** ("${activityName}") cuenta con ambas firmas institucionales requeridas (Solicitante y Director de Escuela).\n\nLos formularios oficiales en formato PDF han sido consolidados con las firmas digitales correspondientes y la solicitud se encuentra lista para ser remitida a la dependencia de Presupuesto.`
+        : `Nos complace informarle que la solicitud de extensión **#${idSolicitud}** ("${activityName}") cuenta con la firma requerida del Director de Escuela, quien también es el propietario de la solicitud.\n\nLos formularios oficiales han sido consolidados y la solicitud se encuentra lista para ser remitida a la dependencia de Presupuesto.`;
       const solHtml = this.buildHtmlTemplate({
         title: 'Proceso de Firmas Completado',
-        badgeText: 'Firmas Completas (2/2)',
+          badgeText: firma_solicitante_requerida ? 'Firmas Completas (2/2)' : 'Firma Completa (1/1)',
         badgeColor: '#16a34a',
         recipientName: applicantName,
         message: solMsg,
@@ -1053,7 +1075,7 @@ class WorkflowNotificationService {
           { label: 'Número de Solicitud', value: `#${idSolicitud}` },
           { label: 'Actividad', value: activityName },
           { label: 'Solicitante', value: applicantName },
-          { label: 'Firmas Registradas', value: 'Solicitante y Director(a) de Escuela (2 de 2)' },
+          { label: 'Firmas Registradas', value: firma_solicitante_requerida ? 'Solicitante y Director(a) de Escuela (2 de 2)' : 'Director(a) de Escuela (1 de 1)' },
           { label: 'Estado', value: 'Lista para remisión a Presupuesto' },
           { label: 'Fecha de Finalización de Firmas', value: new Date().toLocaleString('es-CO') }
         ],
@@ -1162,7 +1184,7 @@ class WorkflowNotificationService {
     const applicantId = fullStage.id_usuario;
     const applicantName = fullStage.nombre_solicitante || 'Solicitante';
     const activityName = fullStage.nombre_actividad || 'Actividad de extensión';
-    const applicantEmail = await this.getUserEmail(applicantId);
+    const applicantEmail = await this.getApplicantRecipientEmail(idSolicitud, applicantId);
     const directorEmails = await this.getRoleEmails('director');
 
     const notifications = [];
@@ -1277,7 +1299,7 @@ class WorkflowNotificationService {
     const applicantId = fullStage.id_usuario;
     const applicantName = fullStage.nombre_solicitante || 'Solicitante';
     const activityName = fullStage.nombre_actividad || 'Actividad de extensión';
-    const applicantEmail = await this.getUserEmail(applicantId);
+    const applicantEmail = await this.getApplicantRecipientEmail(idSolicitud, applicantId);
 
     const notifications = [];
 
@@ -1359,7 +1381,7 @@ class WorkflowNotificationService {
     const applicantId = fullStage.id_usuario;
     const applicantName = fullStage.nombre_solicitante || 'Solicitante';
     const activityName = fullStage.nombre_actividad || 'Actividad de extensión';
-    const applicantEmail = await this.getUserEmail(applicantId);
+    const applicantEmail = await this.getApplicantRecipientEmail(idSolicitud, applicantId);
     const directorEmails = await this.getRoleEmails('director');
 
     const requesterName = requestedBy?.name || 'Un usuario participante';

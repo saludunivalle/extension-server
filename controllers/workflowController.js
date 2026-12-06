@@ -153,6 +153,57 @@ async function findUserEmail(userId) {
   return text(rows.find(user => text(user.id_usuario) === text(userId))?.correo_usuario);
 }
 
+async function findUserRole(userId) {
+  const fields = sheetsService.fieldDefinitions.USUARIOS;
+  const rows = (await readRows('USUARIOS')).map((row, i) => rowObject(fields, row, i));
+  return text(rows.find(user => text(user.id_usuario) === text(userId))?.role).toLowerCase();
+}
+
+function isDirectorRole(role) {
+  const normalized = text(role).toLowerCase();
+  return normalized === 'director' || normalized === 'director_escuela' || normalized.includes('director');
+}
+
+function isDirectorOwner(stage, ownerRole) {
+  return Boolean(stage?.id_usuario) && isDirectorRole(ownerRole);
+}
+
+async function getSolicitudEmails(idSolicitud) {
+  const fields = sheetsService.fieldDefinitions.SOLICITUDES;
+  const rows = await readRows('SOLICITUDES');
+  const row = rows.find(r => text(r[0]) === text(idSolicitud));
+  if (!row) return { correo_solicitante: '', correo_coordinador: '' };
+  const obj = rowObject(fields, row, 0);
+  return {
+    correo_solicitante: text(obj.correo_solicitante).toLowerCase(),
+    correo_coordinador: text(obj.correo_coordinador).toLowerCase(),
+  };
+}
+
+async function resolveActorEmail(reqUser) {
+  const direct = text(reqUser?.email).toLowerCase();
+  if (direct) return direct;
+  if (!reqUser?.id) return '';
+  return text(await findUserEmail(reqUser.id)).toLowerCase();
+}
+
+function isSolicitudCollaborator(stage, reqUser, actorEmail, solicitudEmails) {
+  if (text(stage?.id_usuario) === text(reqUser?.id)) return true;
+  if (!actorEmail || !solicitudEmails) return false;
+  return (
+    actorEmail === solicitudEmails.correo_solicitante ||
+    actorEmail === solicitudEmails.correo_coordinador
+  );
+}
+
+function isSolicitudApplicantSigner(stage, reqUser, actorEmail, solicitudEmails) {
+  const correoSolicitante = text(solicitudEmails?.correo_solicitante).toLowerCase();
+  if (correoSolicitante) {
+    return Boolean(actorEmail) && actorEmail === correoSolicitante;
+  }
+  return text(stage?.id_usuario) === text(reqUser?.id);
+}
+
 async function findRoleEmail(role) {
   const emails = await findRoleEmails(role);
   return emails[0] || '';
@@ -377,6 +428,7 @@ function buildUserDirectory(users = []) {
       {
         email: text(user.correo_usuario || user.email),
         name: text(user.nombre_usuario || user.name || user.nombre),
+        role: text(user.role || user.rol),
       },
     ])
   );
@@ -406,7 +458,7 @@ function enrichHistoryEntries(entries = [], userById) {
   });
 }
 
-function buildSignatureSummary(requestSignatures = [], defaultDirectorName = '') {
+function buildSignatureSummary(requestSignatures = [], defaultDirectorName = '', requiresApplicantSignature = true) {
   const solSig = requestSignatures.find(
     (signature) =>
       text(signature.tipo_firma).toLowerCase() === 'solicitante' &&
@@ -420,7 +472,8 @@ function buildSignatureSummary(requestSignatures = [], defaultDirectorName = '')
   return {
     firma_solicitante: Boolean(solSig),
     firma_director: Boolean(dirSig),
-    firmas_completas: Boolean(solSig && dirSig),
+    firmas_completas: Boolean(dirSig && (!requiresApplicantSignature || solSig)),
+    firma_solicitante_requerida: requiresApplicantSignature,
     nombre_solicitante: solSig ? text(solSig.nombre_firmante) : '',
     nombre_director: dirSig ? text(dirSig.nombre_firmante) : defaultDirectorName,
     firma_solicitante_info: solSig
@@ -508,7 +561,12 @@ const getQueue = async (req, res, next) => {
           const parsed = typeof item.comentarios === 'string' ? JSON.parse(item.comentarios) : item.comentarios;
           storedNotes = parsed?.notas_presupuesto_pdf || parsed?.notas_decanato_pdf || '';
         } catch (e) {}
-        const sigSummary = buildSignatureSummary(signaturesByRequest.get(text(item.id_solicitud)) || [], defaultDirectorName);
+        const owner = userById.get(text(item.id_usuario));
+        const sigSummary = buildSignatureSummary(
+          signaturesByRequest.get(text(item.id_solicitud)) || [],
+          defaultDirectorName,
+          !isDirectorOwner(item, owner?.role),
+        );
         return {
           ...item,
           notas_presupuesto_pdf: storedNotes,
@@ -614,7 +672,12 @@ const getConsultationQueue = async (req, res, next) => {
           const parsed = typeof item.comentarios === 'string' ? JSON.parse(item.comentarios) : item.comentarios;
           storedNotes = parsed?.notas_presupuesto_pdf || parsed?.notas_decanato_pdf || '';
         } catch (e) {}
-        const sigSummary = buildSignatureSummary(signaturesByRequest.get(text(item.id_solicitud)) || [], defaultDirectorName);
+        const owner = userById.get(text(item.id_usuario));
+        const sigSummary = buildSignatureSummary(
+          signaturesByRequest.get(text(item.id_solicitud)) || [],
+          defaultDirectorName,
+          !isDirectorOwner(item, owner?.role),
+        );
         return {
           ...item,
           notas_presupuesto_pdf: storedNotes,
@@ -895,7 +958,11 @@ const updateObservation = async (req, res, next) => {
     }
     if (!current) return res.status(404).json({ success: false, error: 'Observación no encontrada' });
     const role = text(req.user.role).toLowerCase() || 'solicitante';
-    const isOwner = text(stage.id_usuario) === text(req.user.id);
+    const [solicitudEmails, actorEmail] = await Promise.all([
+      getSolicitudEmails(req.params.idSolicitud),
+      resolveActorEmail(req.user),
+    ]);
+    const isOwner = isSolicitudCollaborator(stage, req.user, actorEmail, solicitudEmails);
     const isAuthor = text(current.id_usuario_autor) === text(req.user.id);
     const isStageReviewer = ROLE_STAGE[role] === currentStage || ROLE_STAGE[role] === stage.etapa_codigo;
     const isRevisor2InStage = role === 'revisor_2' && stage.etapa_codigo === STAGES.REVISION_2;
@@ -949,7 +1016,17 @@ const sign = async (req, res, next) => {
     if (!isDirector && rawRole !== 'solicitante' && !isAdmin) return res.status(403).json({ success: false, error: 'Rol no autorizado para firmar' });
     const stage = await findStage(req.params.idSolicitud);
     if (!stage || stage.etapa_codigo !== STAGES.FIRMAS) return res.status(409).json({ success: false, error: 'La solicitud no está pendiente de firmas' });
-    if (!isDirector && !isAdmin && text(stage.id_usuario) !== text(req.user.id)) return res.status(403).json({ success: false, error: 'Solo el solicitante puede registrar esta firma' });
+    const ownerRole = await findUserRole(stage.id_usuario);
+    const directorOwner = isDirector && text(stage.id_usuario) === text(req.user.id) && isDirectorRole(ownerRole || rawRole);
+    if (!isDirector && !isAdmin) {
+      const [solicitudEmails, actorEmail] = await Promise.all([
+        getSolicitudEmails(req.params.idSolicitud),
+        resolveActorEmail(req.user),
+      ]);
+      if (!isSolicitudApplicantSigner(stage, req.user, actorEmail, solicitudEmails)) {
+        return res.status(403).json({ success: false, error: 'Solo el solicitante puede registrar esta firma' });
+      }
+    }
     const type = isDirector ? 'director_escuela' : 'solicitante';
     const fields = sheetsService.fieldDefinitions.FIRMAS;
     const requestSignatures = (await readRows('FIRMAS')).map((row, i) => rowObject(fields, row, i))
@@ -981,16 +1058,19 @@ const sign = async (req, res, next) => {
     await append('FIRMAS', fields, signature);
     const signatures = (await readRows('FIRMAS')).map((row, i) => rowObject(fields, row, i))
       .filter(item => text(item.id_solicitud) === text(req.params.idSolicitud) && text(item.estado).toLowerCase() === 'firmada');
-    const bothSigned = signatures.some(item => text(item.tipo_firma).toLowerCase() === 'solicitante') && signatures.some(item => ['director_escuela', 'director'].includes(text(item.tipo_firma).toLowerCase()));
+    const hasApplicantSignature = signatures.some(item => text(item.tipo_firma).toLowerCase() === 'solicitante');
+    const hasDirectorSignature = signatures.some(item => ['director_escuela', 'director'].includes(text(item.tipo_firma).toLowerCase()));
+    const signaturesComplete = hasDirectorSignature && (directorOwner || hasApplicantSignature);
     const updated = await updateStage(stage, { estado_etapa: 'en_revision' });
-    await logHistory(stage.id_solicitud, STAGES.FIRMAS, 'firmar', stage.estado_etapa, bothSigned ? 'completas' : 'parcial', req);
+    await logHistory(stage.id_solicitud, STAGES.FIRMAS, 'firmar', stage.estado_etapa, signaturesComplete ? 'completas' : 'parcial', req);
 
     let notifications = [];
     try {
       notifications = await workflowNotificationService.notifySignatureRegistered({
         stage: updated,
         signature,
-        bothSigned,
+        bothSigned: signaturesComplete,
+        firma_solicitante_requerida: !directorOwner,
         signerUser: req.user
       });
     } catch (notifErr) {
@@ -1035,7 +1115,11 @@ const deleteSignature = async (req, res, next) => {
     }
 
     if (!isDirector && !isAdmin) {
-      if (text(stage.id_usuario) !== text(req.user.id)) {
+      const [solicitudEmails, actorEmail] = await Promise.all([
+        getSolicitudEmails(req.params.idSolicitud),
+        resolveActorEmail(req.user),
+      ]);
+      if (!isSolicitudApplicantSigner(stage, req.user, actorEmail, solicitudEmails)) {
         return res.status(403).json({ success: false, error: 'Solo el solicitante dueño de la solicitud puede eliminar su firma' });
       }
       targetType = 'solicitante';
@@ -1276,9 +1360,18 @@ const sendToPresupuesto = async (req, res, next) => {
     const fields = sheetsService.fieldDefinitions.FIRMAS;
     const signatures = (await readRows('FIRMAS')).map((row, i) => rowObject(fields, row, i))
       .filter(item => text(item.id_solicitud) === text(req.params.idSolicitud) && item.estado === 'firmada');
-    const bothSigned = signatures.some(item => item.tipo_firma === 'solicitante') && signatures.some(item => item.tipo_firma === 'director_escuela');
-    if (!bothSigned) {
-      return res.status(409).json({ success: false, error: 'La solicitud aún no cuenta con las dos firmas' });
+    const ownerRole = await findUserRole(stage.id_usuario);
+    const directorOwnedRequest = isDirectorRole(ownerRole);
+    const hasApplicantSignature = signatures.some(item => item.tipo_firma === 'solicitante');
+    const hasDirectorSignature = signatures.some(item => ['director_escuela', 'director'].includes(text(item.tipo_firma).toLowerCase()));
+    const signaturesComplete = hasDirectorSignature && (directorOwnedRequest || hasApplicantSignature);
+    if (!signaturesComplete) {
+      return res.status(409).json({
+        success: false,
+        error: directorOwnedRequest
+          ? 'La solicitud aún no cuenta con la firma del director propietario'
+          : 'La solicitud aún no cuenta con las dos firmas'
+      });
     }
 
     const recipients = [
