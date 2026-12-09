@@ -196,7 +196,29 @@ const loadTemplateWorkbook = async (templatePath) => {
                   ['x', 'si', 'no', 'n/a', 'na'].includes(trimmed) ||
                   ['dia', 'mes', 'anio'].includes(exactField);
                 
-                if (!isShortOrBinary) {
+                // Las opciones del Formulario 1 se representan con una "X".
+                // La plantilla puede traer una alineación distinta, por lo que
+                // la centramos explícitamente tanto horizontal como verticalmente.
+                if (trimmed === 'x') {
+                  const markAlignment = {
+                    ...(cell.alignment || {}),
+                    horizontal: 'center',
+                    vertical: 'middle',
+                  };
+                  cell.alignment = markAlignment;
+
+                  if (cell.isMerged && cell.master) {
+                    const mergeRange = sheet._merges?.[cell.master.address]?.model;
+                    if (mergeRange) {
+                      for (let r = mergeRange.top; r <= mergeRange.bottom; r++) {
+                        const mRow = sheet.getRow(r);
+                        for (let c = mergeRange.left; c <= mergeRange.right; c++) {
+                          mRow.getCell(c).alignment = markAlignment;
+                        }
+                      }
+                    }
+                  }
+                } else if (!isShortOrBinary) {
                   const textAlignment = {
                     ...(cell.alignment || {}),
                     wrapText: true,

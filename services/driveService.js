@@ -463,10 +463,15 @@ class DriveService {
         // Obtener títulos de todas las hojas
         const spreadsheetInfo = await sheets.spreadsheets.get({
           spreadsheetId: fileId,
-          fields: 'sheets.properties.title'
+          fields: 'sheets.properties(sheetId,title)'
         });
-        const sheetTitles = (spreadsheetInfo.data.sheets || []).map(s => s.properties.title);
+        const sheetProperties = (spreadsheetInfo.data.sheets || []).map(s => s.properties);
+        const sheetTitles = sheetProperties.map(properties => properties.title);
+        const sheetIdsByTitle = new Map(
+          sheetProperties.map(properties => [properties.title, properties.sheetId])
+        );
         const updates = [];
+        const centeredMarkRequests = [];
         for (const title of sheetTitles) {
           const sheetData = await sheets.spreadsheets.values.get({
             spreadsheetId: fileId,
@@ -493,6 +498,30 @@ class DriveService {
                       range: `'${title}'!${colLetter}${r + 1}`,
                       values: [[replacedValue]]
                     });
+
+                    // Las opciones del formulario se representan con una X.
+                    // Este flujo usa Google Sheets directamente, por lo que
+                    // debemos aplicar aquí la alineación de la marca.
+                    if (String(replacedValue).trim().toLowerCase() === 'x') {
+                      centeredMarkRequests.push({
+                        repeatCell: {
+                          range: {
+                            sheetId: sheetIdsByTitle.get(title),
+                            startRowIndex: r,
+                            endRowIndex: r + 1,
+                            startColumnIndex: c,
+                            endColumnIndex: c + 1,
+                          },
+                          cell: {
+                            userEnteredFormat: {
+                              horizontalAlignment: 'CENTER',
+                              verticalAlignment: 'MIDDLE',
+                            },
+                          },
+                          fields: 'userEnteredFormat.horizontalAlignment,userEnteredFormat.verticalAlignment',
+                        },
+                      });
+                    }
                   }
                 }
               }
@@ -508,6 +537,14 @@ class DriveService {
             }
           });
           console.log(`✅ Reemplazados ${updates.length} marcadores en todas las pestañas del Google Sheet`);
+        }
+
+        if (centeredMarkRequests.length > 0) {
+          await sheets.spreadsheets.batchUpdate({
+            spreadsheetId: fileId,
+            resource: { requests: centeredMarkRequests },
+          });
+          console.log(`✅ Centradas ${centeredMarkRequests.length} marcas X en el reporte`);
         }
         
       } else {
